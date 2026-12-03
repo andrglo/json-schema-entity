@@ -359,7 +359,14 @@ describe('sql-view paging (mssql)', function() {
       expect(ms('t', {order: 'id', skip: 5, limit: 10})).to.equal(
         'SELECT TOP 10 * FROM (SELECT ROW_NUMBER() OVER (ORDER BY ' +
           '[id]) AS row_number,* FROM (SELECT * FROM [t]) t) t ' +
-          'WHERE row_number > 5'
+          'WHERE row_number > 5 ORDER BY row_number'
+      )
+    })
+    it('should order the outer query by row_number when skipping', function() {
+      expect(ms('t', {order: 'id', skip: 5})).to.equal(
+        'SELECT * FROM (SELECT ROW_NUMBER() OVER (ORDER BY ' +
+          '[id]) AS row_number,* FROM (SELECT * FROM [t]) t) t ' +
+          'WHERE row_number > 5 ORDER BY row_number'
       )
     })
     it('should not page when not asked', function() {

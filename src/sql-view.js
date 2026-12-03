@@ -260,7 +260,11 @@ function build(view, criteria) {
         statement +
         ') t) t ' +
         'WHERE row_number > ' +
-        checkPaging(criteria.skip, 'skip')
+        checkPaging(criteria.skip, 'skip') +
+        // TOP without ORDER BY is not deterministic: SQL Server may
+        // return any n rows past skip, in any order (a parallel plan
+        // can skip or repeat rows across pages)
+        ' ORDER BY row_number'
     } else {
       if (orderBy.length) {
         statement += ' ORDER BY ' + orderBy.join()
