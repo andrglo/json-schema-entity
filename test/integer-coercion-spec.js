@@ -341,4 +341,211 @@ module.exports = function (options) {
         })
     })
   })
+
+  // The insert leaves an auto-increment property to the database, so the
+  // value a new record carries for it is never stored: it is left as it
+  // comes, neither coerced nor refused, as in 7.3.4. Once the record
+  // exists the property is a key compared with the stored row, and an
+  // update coerces and checks it as any other integer.
+  describe('auto-increment integer properties', function () {
+    let db
+    let table
+    const tables = ['ai_child', 'ai_parent']
+
+    const rowOf = (name, rowId) =>
+      db
+        .query(`SELECT * FROM ${name} WHERE id = ${rowId}`)
+        .then(res => rowsOf(res)[0])
+    const countOf = name =>
+      db
+        .query(`SELECT count(*) AS n FROM ${name}`)
+        .then(res => Number(rowsOf(res)[0].n))
+
+    before(function () {
+      db = options.db
+      const key =
+        db.dialect === 'mssql'
+          ? 'id integer identity(1, 1) primary key'
+          : 'id serial primary key'
+      return db
+        .execute(`CREATE TABLE ai_parent (${key}, name varchar(30))`)
+        .then(() =>
+          db.execute(
+            `CREATE TABLE ai_child (${key}, parent_id integer, ` +
+              'name varchar(30))'
+          )
+        )
+        .then(function () {
+          const name = {type: 'string', maxLength: 30}
+          const def = entity(
+            'ai_parent',
+            {
+              properties: {
+                id: {
+                  type: 'integer',
+                  autoIncrement: true,
+                  primaryKey: true
+                },
+                name
+              }
+            },
+            {dialect: db.dialect}
+          )
+          def.hasMany('ai_child as children', {
+            properties: {
+              id: {
+                type: 'integer',
+                autoIncrement: true,
+                primaryKey: true
+              },
+              parent_id: {type: 'integer', $ref: 'ai_parent'},
+              name
+            }
+          })
+          table = def.new(db)
+        })
+    })
+
+    after(function () {
+      return tables.reduce(
+        (chain, name) =>
+          chain.then(() => db.execute(`DROP TABLE ${name}`)),
+        Promise.resolve()
+      )
+    })
+
+    // the stored row carries the id the database generated, which is
+    // the one the created record returns
+    const createdWithDatabaseId = (sent, name) =>
+      table.create({id: sent, name}).then(record => {
+        assert.strictEqual(typeof record.id, 'number')
+        assert.notStrictEqual(record.id, sent)
+        return rowOf('ai_parent', record.id).then(row => {
+          assert(row, 'the row should be stored')
+          assert.strictEqual(row.name, name)
+          return record
+        })
+      })
+
+    it('creates a record whose auto-increment value is not an integer', function () {
+      return createdWithDatabaseId('CC999', 'not an integer')
+    })
+
+    it('creates a record whose auto-increment value is a decimal string, with the id of the database', function () {
+      return createdWithDatabaseId('777777', 'decimal string').then(
+        record => assert.notStrictEqual(record.id, 777777)
+      )
+    })
+
+    it('creates the children of a new record whose auto-increment values are not integers', function () {
+      return table
+        .create({
+          name: 'with children',
+          children: [
+            {id: 'X1', name: 'c1'},
+            {id: 'X2', name: 'c2'}
+          ]
+        })
+        .then(record => {
+          assert.strictEqual(record.children.length, 2)
+          return Promise.all(
+            record.children.map(child => {
+              assert.strictEqual(typeof child.id, 'number')
+              return rowOf('ai_child', child.id).then(row => {
+                assert(row, 'the child row should be stored')
+                assert.strictEqual(row.parent_id, record.id)
+              })
+            })
+          )
+        })
+    })
+
+    it('builds and saves a new instance whose auto-increment value is not an integer', function () {
+      const instance = table.createInstance({
+        id: 'CC998',
+        name: 'instance'
+      })
+      assert.strictEqual(instance.id, 'CC998')
+      instance.id = 'CC997'
+      assert.strictEqual(instance.id, 'CC997')
+      return instance
+        .save()
+        .then(() =>
+          db
+            .query("SELECT id FROM ai_parent WHERE name = 'instance'")
+            .then(res => assert.strictEqual(rowsOf(res).length, 1))
+        )
+    })
+
+    it('refuses on postgres an update whose auto-increment key is not an integer', function () {
+      if (db.dialect !== 'postgres') {
+        return
+      }
+      return table.create({name: 'stored'}).then(record =>
+        countOf('ai_parent').then(before =>
+          table
+            .update({id: 'CC999', name: 'changed'}, record.id)
+            .then(
+              () => {
+                throw new Error('the update should have been refused')
+              },
+              err => {
+                assert(
+                  err instanceof EntityError,
+                  'expected an EntityError, got: ' + err.message
+                )
+                assert(
+                  (err.errors || []).some(e => e.path === 'id'),
+                  'the error should name id'
+                )
+                return Promise.all([
+                  countOf('ai_parent'),
+                  rowOf('ai_parent', record.id)
+                ]).then(([after, row]) => {
+                  assert.strictEqual(after, before)
+                  assert.strictEqual(row.name, 'stored')
+                })
+              }
+            )
+        )
+      )
+    })
+
+    it('refuses on postgres a child of a stored record whose auto-increment key is not an integer', function () {
+      if (db.dialect !== 'postgres') {
+        return
+      }
+      return table.create({name: 'stored parent'}).then(record =>
+        countOf('ai_child').then(before =>
+          table
+            .update(
+              {
+                id: record.id,
+                name: 'stored parent',
+                children: [{id: 'X3', name: 'c3'}]
+              },
+              record.id
+            )
+            .then(
+              () => {
+                throw new Error('the update should have been refused')
+              },
+              err => {
+                assert(
+                  err instanceof EntityError,
+                  'expected an EntityError, got: ' + err.message
+                )
+                assert(
+                  (err.errors || []).some(e => e.path === 'id'),
+                  'the error should name id'
+                )
+                return countOf('ai_child').then(after =>
+                  assert.strictEqual(after, before)
+                )
+              }
+            )
+        )
+      )
+    })
+  })
 }

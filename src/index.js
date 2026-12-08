@@ -76,8 +76,10 @@ function invalidInteger(name, value) {
 // associations, are coerced in place by the dialect (adapter.toInteger):
 // a decimal integer string becomes the number stored for it, so hooks
 // and validations see that number; a value the dialect refuses anyway
-// may be refused here.
-function coerceIntegers(record, data, errors) {
+// may be refused here. The auto-increment properties of a new record,
+// and of the records created with it, are left as they come: the insert
+// leaves them to the database.
+function coerceIntegers(record, data, errors, isNew) {
   if (record === null || typeof record !== 'object') {
     return errors
   }
@@ -86,6 +88,7 @@ function coerceIntegers(record, data, errors) {
     if (
       value === undefined ||
       value === null ||
+      (isNew === true && property.autoIncrement) ||
       !data.adapter.isIntegerProperty(property)
     ) {
       return
@@ -99,14 +102,14 @@ function coerceIntegers(record, data, errors) {
   })
   _.forEach(data.associations, function (association) {
     toArray(record[association.data.key]).forEach(record =>
-      coerceIntegers(record, association.data, errors)
+      coerceIntegers(record, association.data, errors, isNew)
     )
   })
   return errors
 }
 
-function assertIntegers(record, data) {
-  const errors = coerceIntegers(record, data, [])
+function assertIntegers(record, data, isNew) {
+  const errors = coerceIntegers(record, data, [], isNew)
   if (errors.length > 0) {
     throw new EntityError({
       message: 'Validation error',
@@ -656,10 +659,13 @@ class TableRecordSchema {
     _.forEach(data.properties, function (property, name) {
       const integer = data.adapter.isIntegerProperty(property)
       columns.set(name, function (value) {
-        // values read from the database are kept as they come
+        // values read from the database are kept as they come, and so
+        // is the auto-increment value of a new record, which the insert
+        // leaves to the database
         if (
           integer &&
           !this.loading &&
+          !(this.isNew === true && property.autoIncrement) &&
           value !== undefined &&
           value !== null
         ) {
@@ -772,7 +778,7 @@ class TableRecordSchema {
           }
           value = Object.assign({}, value)
           if (!this.loading) {
-            assertIntegers(value, association.data)
+            assertIntegers(value, association.data, this.isNew)
           }
           return buildEntity(
             value,
@@ -1651,7 +1657,7 @@ module.exports = function (schemaName, schema, config) {
                 isInstance
                   ? Promise.resolve()
                   : Promise.resolve().then(function () {
-                      assertIntegers(entity, data)
+                      assertIntegers(entity, data, true)
                       return validateFields(entity, data)
                     })
               )
@@ -1915,7 +1921,7 @@ module.exports = function (schemaName, schema, config) {
             },
             createInstance: function (entity) {
               if (entity) {
-                assertIntegers(entity, data)
+                assertIntegers(entity, data, true)
               }
               return buildEntity(
                 entity || {},
