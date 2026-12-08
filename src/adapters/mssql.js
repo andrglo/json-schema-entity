@@ -440,6 +440,29 @@ module.exports = function () {
     }
   }
 
+  // The value an integer property takes when it enters a record, or
+  // NaN when mssql would not store it. An integer property is bound
+  // as an int parameter, which converts the value with Number(),
+  // refuses NaN and what does not fit an int, and drops the fraction:
+  // this converts the same way, so every value stored before is
+  // stored the same.
+  adapter.toInteger = function (value) {
+    let number
+    try {
+      number = typeof value === 'number' ? value : Number(value)
+    } catch (err) {
+      return NaN
+    }
+    if (
+      Number.isNaN(number) ||
+      number < -2147483648 ||
+      number > 2147483647
+    ) {
+      return NaN
+    }
+    return number | 0
+  }
+
   // The mssql driver runs tedious with useUTC (its default), so
   // datetime values arrive as UTC-constructed Dates and
   // toISOString() is the lossless inverse. Do NOT switch this to

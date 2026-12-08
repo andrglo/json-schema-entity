@@ -1,0 +1,482 @@
+'use strict'
+
+/* eslint no-undef:0 */
+
+const assert = require('assert')
+
+const entity = require('../src')
+const EntityError = require('../src/entity-error')
+
+// An update writes a tree of rows: the parent, then each association
+// diffed against what is stored for that parent. Every row it writes must
+// be one the stored record reaches - the parent by its stored key, a child
+// by its key among the stored children of that association of that parent,
+// at every depth. These specs pin that, plus the cases that keep working:
+// adding, changing and removing children of the parent itself.
+//
+// Asserted with raw SQL snapshots of every table, so "refused" also proves
+// that no other row changed.
+module.exports = function (options) {
+  const tables = [
+    'ak_parent',
+    'ak_item',
+    'ak_detail',
+    'ak_note',
+    'ak_profile'
+  ]
+  const rowsOf = res =>
+    res.length !== undefined ? res : res.recordset
+
+  describe('association keys on update', function () {
+    let db
+    let table
+
+    const snapshot = () =>
+      tables.reduce(
+        (chain, name) =>
+          chain.then(all =>
+            db
+              .query(`SELECT * FROM ${name} ORDER BY id`)
+              .then(res => Object.assign(all, {[name]: rowsOf(res)}))
+          ),
+        Promise.resolve({})
+      )
+
+    const rowOf = (name, id) =>
+      db
+        .query(`SELECT * FROM ${name} WHERE id = ${id}`)
+        .then(res => rowsOf(res)[0])
+
+    const expectRefusal = (promise, type) =>
+      snapshot().then(before =>
+        promise.then(
+          () => {
+            throw new Error('the update should have been refused')
+          },
+          err => {
+            assert(
+              err instanceof EntityError,
+              'expected an EntityError, got: ' + err.message
+            )
+            if (type) {
+              assert.strictEqual(err.type, type, err.message)
+            }
+            return snapshot().then(after =>
+              assert.deepStrictEqual(after, before)
+            )
+          }
+        )
+      )
+
+    before(function () {
+      db = options.db
+      const parentFk = 'parent_id integer'
+      const ddl = [
+        'CREATE TABLE ak_parent (id integer primary key, name varchar(30))',
+        `CREATE TABLE ak_item (id integer primary key, ${parentFk}, name varchar(30))`,
+        'CREATE TABLE ak_detail (id integer primary key, item_id integer, name varchar(30))',
+        `CREATE TABLE ak_note (id integer primary key, ${parentFk}, name varchar(30))`,
+        `CREATE TABLE ak_profile (id integer primary key, ${parentFk}, name varchar(30))`
+      ]
+      return ddl
+        .reduce(
+          (chain, sql) => chain.then(() => db.execute(sql)),
+          Promise.resolve()
+        )
+        .then(function () {
+          const name = {type: 'string', maxLength: 30}
+          // the dialect is given up front: setDialect() does not reach
+          // associations that are already declared
+          const def = entity(
+            'ak_parent',
+            {
+              properties: {
+                id: {type: 'integer', primaryKey: true},
+                name
+              }
+            },
+            {dialect: db.dialect}
+          )
+          const items = def.hasMany('ak_item as items', {
+            properties: {
+              id: {type: 'integer', primaryKey: true},
+              parent_id: {type: 'integer', $ref: 'ak_parent'},
+              name
+            }
+          })
+          items.hasMany('ak_detail as details', {
+            properties: {
+              id: {type: 'integer', primaryKey: true},
+              item_id: {type: 'integer', $ref: 'ak_item'},
+              name
+            }
+          })
+          def.hasMany('ak_note as notes', {
+            properties: {
+              id: {type: 'integer', primaryKey: true},
+              parent_id: {type: 'integer', $ref: 'ak_parent'},
+              name
+            }
+          })
+          // lets a spec change the key after the stored one was checked
+          def.beforeUpdate(function (options) {
+            if (options && options.moveTo) {
+              this.id = options.moveTo
+            }
+          })
+          def.hasOne('ak_profile as profile', {
+            properties: {
+              id: {type: 'integer', primaryKey: true},
+              parent_id: {type: 'integer', $ref: 'ak_parent'},
+              name
+            }
+          })
+          table = def.new(db)
+        })
+    })
+
+    // parent 1: items 11 (detail 111) and 12, note 11, profile 101
+    // parent 2: item 21 (detail 211), note 21, profile 201
+    // parent 3: nothing
+    beforeEach(function () {
+      const rows = [
+        "INSERT INTO ak_parent VALUES (1, 'p1')",
+        "INSERT INTO ak_parent VALUES (2, 'p2')",
+        "INSERT INTO ak_parent VALUES (3, 'p3')",
+        "INSERT INTO ak_item VALUES (11, 1, 'i11')",
+        "INSERT INTO ak_item VALUES (12, 1, 'i12')",
+        "INSERT INTO ak_item VALUES (21, 2, 'i21')",
+        "INSERT INTO ak_detail VALUES (111, 11, 'd111')",
+        "INSERT INTO ak_detail VALUES (211, 21, 'd211')",
+        "INSERT INTO ak_note VALUES (11, 1, 'n11')",
+        "INSERT INTO ak_note VALUES (21, 2, 'n21')",
+        "INSERT INTO ak_profile VALUES (101, 1, 'pf101')",
+        "INSERT INTO ak_profile VALUES (201, 2, 'pf201')"
+      ]
+      return tables
+        .map(name => `DELETE FROM ${name}`)
+        .concat(rows)
+        .reduce(
+          (chain, sql) => chain.then(() => db.execute(sql)),
+          Promise.resolve()
+        )
+    })
+
+    after(function () {
+      return tables.reduce(
+        (chain, name) =>
+          chain.then(() => db.execute(`DROP TABLE ${name}`)),
+        Promise.resolve()
+      )
+    })
+
+    it('refuses a hasOne child that is not the stored child of the parent', function () {
+      return expectRefusal(
+        table.update(
+          {id: 1, profile: {id: 201, parent_id: 1, name: 'changed'}},
+          1
+        ),
+        'InvalidData'
+      )
+    })
+
+    it('refuses a hasOne child when the parent has no stored child', function () {
+      return expectRefusal(
+        table.update(
+          {id: 3, profile: {id: 201, parent_id: 3, name: 'changed'}},
+          3
+        ),
+        'InvalidData'
+      )
+    })
+
+    it('refuses a hasMany child when the parent has no stored children', function () {
+      return expectRefusal(
+        table.update(
+          {id: 3, notes: [{id: 21, parent_id: 3, name: 'changed'}]},
+          3
+        ),
+        'InvalidData'
+      )
+    })
+
+    it('refuses a hasMany child whose key is not among the stored children', function () {
+      return expectRefusal(
+        table.update(
+          {
+            id: 1,
+            notes: [
+              {id: 11, parent_id: 1, name: 'n11'},
+              {id: 21, parent_id: 1, name: 'changed'}
+            ]
+          },
+          1
+        ),
+        'InvalidData'
+      )
+    })
+
+    it('refuses a grandchild whose key is not among the stored grandchildren', function () {
+      return expectRefusal(
+        table.update(
+          {
+            id: 1,
+            items: [
+              {
+                id: 11,
+                parent_id: 1,
+                name: 'i11',
+                details: [
+                  {id: 111, item_id: 11, name: 'd111'},
+                  {id: 211, item_id: 11, name: 'changed'}
+                ]
+              },
+              {id: 12, parent_id: 1, name: 'i12'}
+            ]
+          },
+          1
+        ),
+        'InvalidData'
+      )
+    })
+
+    it('refuses a grandchild when the child has no stored grandchildren', function () {
+      return expectRefusal(
+        table.update(
+          {
+            id: 1,
+            items: [
+              {
+                id: 11,
+                parent_id: 1,
+                name: 'i11',
+                details: [{id: 111, item_id: 11, name: 'd111'}]
+              },
+              {
+                id: 12,
+                parent_id: 1,
+                name: 'i12',
+                details: [{id: 211, item_id: 12, name: 'changed'}]
+              }
+            ]
+          },
+          1
+        ),
+        'InvalidData'
+      )
+    })
+
+    it('still changes, adds and removes the children of the parent itself', function () {
+      return snapshot()
+        .then(before =>
+          table
+            .update(
+              {
+                id: 1,
+                name: 'p1x',
+                profile: {id: 101, parent_id: 1, name: 'pf101x'},
+                notes: [{id: 12, name: 'n12'}],
+                items: [
+                  {
+                    id: 11,
+                    parent_id: 1,
+                    name: 'i11x',
+                    details: [
+                      {id: 111, item_id: 11, name: 'd111x'},
+                      {id: 112, name: 'd112'}
+                    ]
+                  },
+                  {id: 13, name: 'i13'}
+                ]
+              },
+              1
+            )
+            .then(() => snapshot())
+            .then(after => ({before, after}))
+        )
+        .then(({before, after}) => {
+          const byId = (rows, id) => rows.find(r => r.id === id)
+          assert.strictEqual(byId(after.ak_parent, 1).name, 'p1x')
+          assert.strictEqual(
+            byId(after.ak_profile, 101).name,
+            'pf101x'
+          )
+          assert.deepStrictEqual(
+            after.ak_item.map(r => [r.id, r.parent_id, r.name]),
+            [
+              [11, 1, 'i11x'],
+              [13, 1, 'i13'],
+              [21, 2, 'i21']
+            ]
+          )
+          assert.deepStrictEqual(
+            after.ak_detail.map(r => [r.id, r.item_id, r.name]),
+            [
+              [111, 11, 'd111x'],
+              [112, 11, 'd112'],
+              [211, 21, 'd211']
+            ]
+          )
+          assert.deepStrictEqual(
+            after.ak_note.map(r => [r.id, r.parent_id, r.name]),
+            [
+              [12, 1, 'n12'],
+              [21, 2, 'n21']
+            ]
+          )
+          // the rows of the other parents are untouched
+          for (const name of tables) {
+            const other = rows =>
+              rows.filter(
+                r =>
+                  r.parent_id === 2 ||
+                  r.item_id === 21 ||
+                  (name === 'ak_parent' && r.id !== 1)
+              )
+            assert.deepStrictEqual(
+              other(after[name]),
+              other(before[name])
+            )
+          }
+        })
+    })
+
+    it('scopes a child update to the stored parent', function () {
+      return table.fetch({where: {id: 1}}).then(([parent]) =>
+        // item 12 moves to parent 2 after the parent was read
+        db
+          .execute('UPDATE ak_item SET parent_id = 2 WHERE id = 12')
+          .then(() => {
+            parent.items[1].name = 'changed'
+            return expectRefusal(parent.save())
+          })
+          .then(() => rowOf('ak_item', 12))
+          .then(row => assert.strictEqual(row.name, 'i12'))
+      )
+    })
+
+    it('scopes a child delete to the stored parent', function () {
+      return table.fetch({where: {id: 1}}).then(([parent]) =>
+        db
+          .execute('UPDATE ak_item SET parent_id = 2 WHERE id = 12')
+          .then(() => {
+            parent.items = [parent.items[0]]
+            return expectRefusal(parent.save())
+          })
+          .then(() => rowOf('ak_item', 12))
+          .then(row => assert.strictEqual(row.parent_id, 2))
+      )
+    })
+
+    it('scopes a grandchild update to the stored child', function () {
+      return table.fetch({where: {id: 1}}).then(([parent]) =>
+        db
+          .execute('UPDATE ak_detail SET item_id = 21 WHERE id = 111')
+          .then(() => {
+            parent.items[0].details[0].name = 'changed'
+            return expectRefusal(parent.save())
+          })
+          .then(() => rowOf('ak_detail', 111))
+          .then(row => assert.strictEqual(row.name, 'd111'))
+      )
+    })
+
+    // parent 3 has no children: with children, the foreign key check
+    // refuses it, but only after the parent row was written
+    it('refuses an update whose body key differs from the stored key', function () {
+      return expectRefusal(
+        table.update({id: 2, name: 'changed'}, 3),
+        'InvalidData'
+      )
+    })
+
+    it('refuses a body key differing from the stored key before writing children', function () {
+      return expectRefusal(
+        table.update(
+          {id: 2, name: 'p3', notes: [{id: 99, name: 'new'}]},
+          3
+        ),
+        'InvalidData'
+      )
+    })
+
+    it('refuses saving an instance whose key was changed', function () {
+      return table.fetch({where: {id: 3}}).then(([parent]) => {
+        parent.id = 2
+        return expectRefusal(parent.save(), 'InvalidData')
+      })
+    })
+
+    it('writes the stored row even when a hook changes the key', function () {
+      const parent2 = all => all.ak_parent.find(r => r.id === 2)
+      return snapshot().then(before =>
+        table
+          .update({name: 'changed'}, 3, {moveTo: 2})
+          .catch(() => {})
+          .then(() => snapshot())
+          .then(after =>
+            assert.deepStrictEqual(parent2(after), parent2(before))
+          )
+      )
+    })
+
+    it('coerces the integer keys of children assigned to an instance', function () {
+      return table.fetch({where: {id: 3}}).then(([parent]) => {
+        parent.notes = [{id: '31', name: 'n31'}]
+        assert.strictEqual(parent.notes[0].id, 31)
+        assert.throws(
+          () => {
+            parent.notes = [{id: 'x', name: 'nx'}]
+          },
+          err =>
+            err instanceof EntityError && err.errors[0].path === 'id'
+        )
+      })
+    })
+
+    it('takes the parent key from the stored record when the body has none', function () {
+      return table
+        .update({name: 'p1x', notes: [{id: 12, name: 'n12'}]}, 1)
+        .then(() => Promise.all([rowOf('ak_parent', 1), rowOf('ak_note', 12)]))
+        .then(([parent, note]) => {
+          assert.strictEqual(parent.name, 'p1x')
+          assert.strictEqual(note.parent_id, 1)
+        })
+    })
+  })
+
+  describe('primary key compared the way the database compares it', function () {
+    let db
+    let table
+
+    before(function () {
+      db = options.db
+      return db
+        .execute(
+          'CREATE TABLE ak_code (code char(4) primary key, name varchar(30))'
+        )
+        .then(() => db.execute("INSERT INTO ak_code VALUES ('ab', 'first')"))
+        .then(function () {
+          const def = entity('ak_code', {
+            properties: {
+              code: {type: 'string', maxLength: 4, primaryKey: true},
+              name: {type: 'string', maxLength: 30}
+            }
+          })
+          def.setDialect(db.dialect)
+          table = def.new(db)
+        })
+    })
+
+    after(function () {
+      return db.execute('DROP TABLE ak_code')
+    })
+
+    it('accepts a body key that names the stored row without its padding', function () {
+      return table
+        .update({code: 'ab', name: 'second'}, 'ab')
+        .then(() => db.query("SELECT name FROM ak_code WHERE code = 'ab'"))
+        .then(res => assert.strictEqual(rowsOf(res)[0].name, 'second'))
+    })
+  })
+}

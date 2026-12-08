@@ -7,7 +7,8 @@ var jst = require('./json-schema-table')
 var EntityError = require('./entity-error')
 const {
   convertToUpdatedAt,
-  getUpdatedAtColumnName
+  getUpdatedAtColumnName,
+  isIntegerProperty
 } = require('./adapters/common')
 
 const getErrorMessage = err => err.precedingErrors ? err.precedingErrors.map(e => e.message).join('; ') : err.message
@@ -70,6 +71,97 @@ const hasEqualPrimaryKey = function (a, b, data) {
     return same
   })
   return same
+}
+
+function invalidInteger(name, value) {
+  const shown =
+    ['string', 'number', 'boolean'].indexOf(typeof value) !== -1
+      ? "Value '" + value + "'"
+      : 'Value'
+  return {path: name, message: shown + ' is not a valid integer'}
+}
+
+// The integer properties of a record, and of the records of its
+// associations, are coerced in place to the number the dialect stores
+// for them (adapter.toInteger), so hooks and validations see that
+// number. A value the dialect would not store is refused.
+function coerceIntegers(record, data, errors) {
+  if (record === null || typeof record !== 'object') {
+    return errors
+  }
+  _.forEach(data.properties, function (property, name) {
+    const value = record[name]
+    if (
+      value === undefined ||
+      value === null ||
+      !isIntegerProperty(property)
+    ) {
+      return
+    }
+    const integer = data.adapter.toInteger(value)
+    if (Number.isNaN(integer)) {
+      errors.push(invalidInteger(name, value))
+    } else if (integer !== value) {
+      record[name] = integer
+    }
+  })
+  _.forEach(data.associations, function (association) {
+    toArray(record[association.data.key]).forEach(record =>
+      coerceIntegers(record, association.data, errors)
+    )
+  })
+  return errors
+}
+
+function assertIntegers(record, data) {
+  const errors = coerceIntegers(record, data, [])
+  if (errors.length > 0) {
+    throw new EntityError({
+      message: 'Validation error',
+      type: 'ValidationError',
+      errors: errors
+    })
+  }
+}
+
+// An update writes the stored record: its key is the stored one. A
+// different key in the record being saved is accepted only when the
+// database finds that same stored row by it - a key the column compares
+// equal, like a padded or differently cased one. Any other key is
+// refused, so the update cannot write another row.
+function checkStoredKey(entity, stored, data, self, options) {
+  if (hasEqualPrimaryKey(entity, stored, data)) {
+    return Promise.resolve()
+  }
+  const refuse = () => {
+    throw new EntityError({
+      type: 'InvalidData',
+      message:
+        'Primary key of ' +
+        data.key +
+        ' does not match the stored record'
+    })
+  }
+  const where = {}
+  let comparable = true
+  data.primaryKeyAttributes.forEach(function (name) {
+    const value = entity[name]
+    comparable =
+      comparable &&
+      (typeof value === 'string' || typeof value === 'number')
+    where[name] = value
+  })
+  if (!comparable) {
+    return Promise.resolve().then(refuse)
+  }
+  return self.fetch({where}, options).then(function (found) {
+    if (
+      found.length !== 1 ||
+      !hasEqualPrimaryKey(found[0], stored, data)
+    ) {
+      refuse()
+    }
+  })
 }
 
 function validateModel(is, was, data) {
@@ -471,7 +563,25 @@ class TableRecordSchema {
     tableRecordInfo.set(this, {columns, methods, data, keys})
 
     _.forEach(data.properties, function (property, name) {
+      const integer = isIntegerProperty(property)
       columns.set(name, function (value) {
+        // values read from the database are kept as they come
+        if (
+          integer &&
+          !this.loading &&
+          value !== undefined &&
+          value !== null
+        ) {
+          const coerced = data.adapter.toInteger(value)
+          if (Number.isNaN(coerced)) {
+            throw new EntityError({
+              type: 'InvalidColumnData',
+              message: 'Invalid value',
+              errors: [invalidInteger(name, value)]
+            })
+          }
+          value = coerced
+        }
         if (value && value !== null) {
           if (property.enum) {
             let found
@@ -565,18 +675,24 @@ class TableRecordSchema {
     _.forEach(data.associations, function (association) {
       var name = association.data.key
       columns.set(name, function (value) {
-        var build = value =>
-          isSameEntityInstance(value, this.parent)
-            ? value
-            : buildEntity(
-                Object.assign({}, value),
-                association.data,
-                this.isNew,
-                false,
-                void 0,
-                void 0,
-                this.parent
-              )
+        var build = value => {
+          if (isSameEntityInstance(value, this.parent)) {
+            return value
+          }
+          value = Object.assign({}, value)
+          if (!this.loading) {
+            assertIntegers(value, association.data)
+          }
+          return buildEntity(
+            value,
+            association.data,
+            this.isNew,
+            false,
+            void 0,
+            void 0,
+            this.parent
+          )
+        }
         this.values[name] = Array.isArray(value)
           ? value.map(value => build(value))
           : value
@@ -597,9 +713,22 @@ class TableRecordSchema {
   }
 }
 
+// Loads a record into an instance: values from the database, or from a
+// caller that coerced them before building the instance (create,
+// update, createInstance), so the setters do not coerce them again.
 function setIs(instance, record, it, isNew) {
   const alreadyBuilt = it === void 0
   it = it || tableRecordData.get(instance)
+  const loading = it.loading
+  it.loading = true
+  try {
+    loadIs(instance, record, it, isNew, alreadyBuilt)
+  } finally {
+    it.loading = loading
+  }
+}
+
+function loadIs(instance, record, it, isNew, alreadyBuilt) {
   const was = {}
   it.info.columns.forEach(function (value, key) {
     if (!alreadyBuilt) {
@@ -964,7 +1093,9 @@ function create(entity, options, data, adapter) {
     })
 }
 
-function update(entity, was, options, data, adapter) {
+// `was` is the stored record being updated and `parentKey` the stored
+// key of its parent, when it is a record of an association
+function update(entity, was, options, data, adapter, parentKey) {
   var record
   return runHooks(
     ['beforeUpdate', 'beforeSave'],
@@ -975,15 +1106,15 @@ function update(entity, was, options, data, adapter) {
     .then(function () {
       record = _.pick(entity, data.propertiesList)
       options = Object.assign({}, options, {where: {}})
+      // the row written is the stored one, matched by its stored key
+      // and, for a record of an association, by its parent's
       data.primaryKeyAttributes.map(function (field) {
-        if (
-          entity[field] !== undefined ||
-          options.where[field] === undefined
-        ) {
-          options.where[field] =
-            entity[field] === undefined ? null : entity[field]
-        }
+        options.where[field] =
+          was[field] === undefined ? null : was[field]
       })
+      if (parentKey !== undefined && data.foreignKey) {
+        options.where[data.foreignKey] = parentKey
+      }
       if (data.timestamps && entity.updatedAt !== undefined) {
         options.where.updatedAt = entity.updatedAt || null
       }
@@ -1010,10 +1141,11 @@ function update(entity, was, options, data, adapter) {
                 return a[association.data.foreignKey]
               }
 
+              // a record to update is one of the stored records of
+              // this association of this parent, matched by its key,
+              // whatever the kind of association
               var find = function (entity, entities) {
-                if (!_.isArray(entities)) {
-                  return entities
-                }
+                entities = toArray(entities)
                 for (var i = 0; i < entities.length; i++) {
                   var obj = entities[i]
                   if (
@@ -1048,8 +1180,7 @@ function update(entity, was, options, data, adapter) {
                 })
               }
 
-              var primaryKeyValue =
-                entity[data.primaryKeyAttributes[0]]
+              var primaryKeyValue = was[data.primaryKeyAttributes[0]]
 
               associatedIsEntity = _.isArray(associatedIsEntity)
                 ? associatedIsEntity
@@ -1110,7 +1241,8 @@ function update(entity, was, options, data, adapter) {
                       entity,
                       options,
                       association.data,
-                      adapter
+                      adapter,
+                      primaryKeyValue
                     )
                   })
                 },
@@ -1126,7 +1258,8 @@ function update(entity, was, options, data, adapter) {
                           find(entity, was[association.data.key]),
                           options,
                           association.data,
-                          adapter
+                          adapter,
+                          primaryKeyValue
                         ).then(function (associationEntity) {
                           if (hasMany) {
                             modifiedEntity[associationKey] =
@@ -1149,7 +1282,7 @@ function update(entity, was, options, data, adapter) {
                     toBeCreated,
                     function (chain, entity) {
                       entity[association.data.foreignKey] =
-                        modifiedEntity[data.primaryKeyAttributes[0]]
+                        primaryKeyValue
                       return chain.then(function () {
                         return create(
                           entity,
@@ -1193,7 +1326,9 @@ function update(entity, was, options, data, adapter) {
     })
 }
 
-function destroy(entity, options, data, adapter) {
+// `parentKey` is the stored key of the parent, when `entity` is a
+// record of an association
+function destroy(entity, options, data, adapter, parentKey) {
   return runHooks(
     ['beforeDelete', 'beforeDestroy'],
     entity,
@@ -1213,13 +1348,14 @@ function destroy(entity, options, data, adapter) {
               : [associatedEntity]
           return _.reduce(
             associatedEntity,
-            function (chain, entity) {
+            function (chain, child) {
               return chain.then(function () {
                 return destroy(
-                  entity,
+                  child,
                   options,
                   association.data,
-                  adapter
+                  adapter,
+                  entity[data.primaryKeyAttributes[0]]
                 )
               })
             },
@@ -1233,6 +1369,9 @@ function destroy(entity, options, data, adapter) {
           options.where[field] =
             entity[field] === undefined ? null : entity[field]
         })
+        if (parentKey !== undefined && data.foreignKey) {
+          options.where[data.foreignKey] = parentKey
+        }
         if (data.timestamps) {
           options.where.updatedAt = entity.updatedAt || null
         }
@@ -1406,7 +1545,10 @@ module.exports = function (schemaName, schema, config) {
               return (
                 isInstance
                   ? Promise.resolve()
-                  : validateFields(entity, data)
+                  : Promise.resolve().then(function () {
+                      assertIntegers(entity, data)
+                      return validateFields(entity, data)
+                    })
               )
                 .then(function () {
                   entity = isInstance
@@ -1514,7 +1656,10 @@ module.exports = function (schemaName, schema, config) {
                 return (
                   isInstance
                     ? Promise.resolve()
-                    : validateFields(entity, data)
+                    : Promise.resolve().then(function () {
+                        assertIntegers(entity, data)
+                        return validateFields(entity, data)
+                      })
                 )
                   .then(function () {
                     entity = isInstance
@@ -1531,6 +1676,15 @@ module.exports = function (schemaName, schema, config) {
                           entity,
                           data
                         )
+                  })
+                  .then(function () {
+                    return checkStoredKey(
+                      entity,
+                      was[0],
+                      data,
+                      self,
+                      options
+                    )
                   })
                   .then(function () {
                     return validateModel(
@@ -1659,6 +1813,9 @@ module.exports = function (schemaName, schema, config) {
               })
             },
             createInstance: function (entity) {
+              if (entity) {
+                assertIntegers(entity, data)
+              }
               return buildEntity(
                 entity || {},
                 data,

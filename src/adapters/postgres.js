@@ -2,6 +2,15 @@ var _ = require('lodash')
 var assert = require('assert')
 var common = require('./common')
 
+const POSTGRES_INTEGER = new RegExp(
+  '^[ \\t\\n\\r\\v\\f]*([+-]?)(' +
+    '0[xX](?:_?[0-9a-fA-F])+|' +
+    '0[oO](?:_?[0-7])+|' +
+    '0[bB](?:_?[01])+|' +
+    '[0-9](?:_?[0-9])*' +
+    ')[ \\t\\n\\r\\v\\f]*$'
+)
+
 module.exports = function () {
   var adapter = {
     // Identifiers are escaped by doubling the closing quote character -
@@ -317,6 +326,27 @@ module.exports = function () {
           return value
         }
     }
+  }
+
+  // The value an integer property takes when it enters a record, or
+  // NaN when postgres would not store it. node-pg sends the value as
+  // text and the server parses it, so this accepts exactly that
+  // grammar: blanks of the C locale around an optional sign and
+  // decimal, 0x, 0o or 0b digits, with single underscores between
+  // digits. A number must be an integer. Unsafe integers are refused,
+  // as they cannot be held exactly as a number.
+  adapter.toInteger = function (value) {
+    if (typeof value === 'number') {
+      return Number.isSafeInteger(value) ? value : NaN
+    }
+    const match =
+      typeof value === 'string' && POSTGRES_INTEGER.exec(value)
+    if (!match) {
+      return NaN
+    }
+    const digits = Number(match[2].replace(/_/g, ''))
+    const integer = match[1] === '-' ? 0 - digits : digits
+    return Number.isSafeInteger(integer) ? integer : NaN
   }
 
   // node-pg parses `timestamp without time zone` values as

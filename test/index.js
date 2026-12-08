@@ -12,6 +12,8 @@ require('./association-search-unit-spec')
 const schemaOptionSpec = require('./schema-option-spec')
 const dateInDatetimeSpec = require('./date-in-datetime-spec')
 const enumNullSpec = require('./enum-null-spec')
+const associationKeysSpec = require('./association-keys-spec')
+const integerCoercionSpec = require('./integer-coercion-spec')
 const jstSpec = require('./json-schema-table-spec')
 const personSchema = require('./schemas/person.json')
 
@@ -187,6 +189,22 @@ describe('enum null (postgres)', function () {
 
 describe('enum null (mssql)', function () {
   enumNullSpec(mssqlOptions)
+})
+
+describe('association keys (postgres)', function () {
+  associationKeysSpec(pgOptions)
+})
+
+describe('association keys (mssql)', function () {
+  associationKeysSpec(mssqlOptions)
+})
+
+describe('integer coercion (postgres)', function () {
+  integerCoercionSpec(pgOptions)
+})
+
+describe('integer coercion (mssql)', function () {
+  integerCoercionSpec(mssqlOptions)
 })
 
 describe('sql-view (postgres)', function () {

@@ -30,7 +30,9 @@ exports.create = function (record, data, options) {
         }
         params.push({
           value: value,
-          type: property.type,
+          type: exports.isIntegerProperty(property)
+            ? 'integer'
+            : property.type,
           maxLength: property.maxLength,
           decimals: property.decimals,
           timezone: property.timezone
@@ -107,7 +109,9 @@ exports.update = function (record, data, options) {
         }
         params.push({
           value: value,
-          type: property.type,
+          type: exports.isIntegerProperty(property)
+            ? 'integer'
+            : property.type,
           maxLength: property.maxLength,
           decimals: property.decimals,
           timezone: property.timezone
@@ -124,6 +128,7 @@ exports.update = function (record, data, options) {
     params.push(options.where[attribute])
     return name
   })
+  addParentKey(data, options, findKeys, params)
   const updatedAtColumnName = exports.getUpdatedAtColumnName(data)
   if (updatedAtColumnName) {
     params.push(options.where.updatedAt || null)
@@ -204,6 +209,7 @@ exports.destroy = function (data, options) {
     params.push(options.where[attribute])
     return name
   })
+  addParentKey(data, options, findKeys, params)
   const updatedAtColumnName = exports.getUpdatedAtColumnName(data)
   if (updatedAtColumnName) {
     params.push(options.where.updatedAt || null)
@@ -286,6 +292,36 @@ function checkSchema(value) {
   return value
 }
 exports.checkSchema = checkSchema
+
+// A row of an association is updated or deleted only while it still
+// belongs to its parent: when the caller gives the parent key under the
+// foreign key, the statement also matches the foreign key column, which
+// is the column the fetch joins the parent on. When the foreign key is
+// part of the primary key it is already matched.
+function addParentKey(data, options, findKeys, params) {
+  const foreignKey = data.foreignKey
+  if (
+    foreignKey &&
+    data.primaryKeyAttributes.indexOf(foreignKey) === -1 &&
+    options.where[foreignKey] !== undefined
+  ) {
+    const property = data.properties[foreignKey]
+    findKeys.push((property && property.field) || foreignKey)
+    params.push(options.where[foreignKey])
+  }
+}
+
+// An integer property: `type: 'integer'`, or a list of types that is
+// integer or null, e.g. `['integer', 'null']`. A property with a write
+// mapper is left to its mapper, which decides what values it takes.
+exports.isIntegerProperty = function (property) {
+  const type = property.type
+  const integer = Array.isArray(type)
+    ? type.indexOf('integer') !== -1 &&
+      type.every(type => type === 'integer' || type === 'null')
+    : type === 'integer'
+  return integer && !(property.mapper && property.mapper.write)
+}
 
 function checkRecordsetLength(data, key, n, type) {
   if (n === 0 && key) {
