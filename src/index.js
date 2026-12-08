@@ -76,9 +76,12 @@ function invalidInteger(name, value) {
 // associations, are coerced in place by the dialect (adapter.toInteger):
 // a decimal integer string becomes the number stored for it, so hooks
 // and validations see that number; a value the dialect refuses anyway
-// may be refused here. The auto-increment properties of a new record,
-// and of the records created with it, are left as they come: the insert
-// leaves them to the database.
+// may be refused here. An auto-increment property is never written -
+// the insert and the update leave it to the database - so it is not
+// refused here: the value of a new record, and of the records created
+// with it, is left as it comes; any other is coerced when the dialect
+// takes it, and left as it comes when not, for key matching to decide
+// what happens to its record.
 function coerceIntegers(record, data, errors, isNew) {
   if (record === null || typeof record !== 'object') {
     return errors
@@ -95,7 +98,9 @@ function coerceIntegers(record, data, errors, isNew) {
     }
     const integer = data.adapter.toInteger(value)
     if (integer === undefined) {
-      errors.push(invalidInteger(name, value))
+      if (!property.autoIncrement) {
+        errors.push(invalidInteger(name, value))
+      }
     } else if (integer !== value) {
       record[name] = integer
     }
@@ -660,8 +665,8 @@ class TableRecordSchema {
       const integer = data.adapter.isIntegerProperty(property)
       columns.set(name, function (value) {
         // values read from the database are kept as they come, and so
-        // is the auto-increment value of a new record, which the insert
-        // leaves to the database
+        // is the auto-increment value of a new record; an auto-increment
+        // value is never refused, as it is never written
         if (
           integer &&
           !this.loading &&
@@ -670,14 +675,15 @@ class TableRecordSchema {
           value !== null
         ) {
           const coerced = data.adapter.toInteger(value)
-          if (coerced === undefined) {
+          if (coerced !== undefined) {
+            value = coerced
+          } else if (!property.autoIncrement) {
             throw new EntityError({
               type: 'InvalidColumnData',
               message: 'Invalid value',
               errors: [invalidInteger(name, value)]
             })
           }
-          value = coerced
         }
         if (value && value !== null) {
           if (property.enum) {
