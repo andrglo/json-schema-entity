@@ -30,9 +30,7 @@ exports.create = function (record, data, options) {
         }
         params.push({
           value: value,
-          type: exports.isIntegerProperty(property)
-            ? 'integer'
-            : property.type,
+          type: property.type,
           maxLength: property.maxLength,
           decimals: property.decimals,
           timezone: property.timezone
@@ -109,9 +107,7 @@ exports.update = function (record, data, options) {
         }
         params.push({
           value: value,
-          type: exports.isIntegerProperty(property)
-            ? 'integer'
-            : property.type,
+          type: property.type,
           maxLength: property.maxLength,
           decimals: property.decimals,
           timezone: property.timezone

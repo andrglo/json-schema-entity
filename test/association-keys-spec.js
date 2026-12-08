@@ -424,6 +424,12 @@ module.exports = function (options) {
       return table.fetch({where: {id: 3}}).then(([parent]) => {
         parent.notes = [{id: '31', name: 'n31'}]
         assert.strictEqual(parent.notes[0].id, 31)
+        if (db.dialect === 'mssql') {
+          // mssql refuses nothing new: the driver decides, as before
+          parent.notes = [{id: 'x', name: 'nx'}]
+          assert.strictEqual(parent.notes[0].id, 'x')
+          return
+        }
         assert.throws(
           () => {
             parent.notes = [{id: 'x', name: 'nx'}]
@@ -432,6 +438,27 @@ module.exports = function (options) {
             err instanceof EntityError && err.errors[0].path === 'id'
         )
       })
+    })
+
+    it('saves the one child changed on an instance', function () {
+      return snapshot().then(before =>
+        table
+          .fetch({where: {id: 1}})
+          .then(([parent]) => {
+            parent.items[1].name = 'i12x'
+            return parent.save()
+          })
+          .then(() => snapshot())
+          .then(after => {
+            const changed = before.ak_item.map(r =>
+              r.id === 12 ? Object.assign({}, r, {name: 'i12x'}) : r
+            )
+            assert.deepStrictEqual(after.ak_item, changed)
+            for (const name of tables.filter(n => n !== 'ak_item')) {
+              assert.deepStrictEqual(after[name], before[name])
+            }
+          })
+      )
     })
 
     it('takes the parent key from the stored record when the body has none', function () {
@@ -448,35 +475,212 @@ module.exports = function (options) {
   describe('primary key compared the way the database compares it', function () {
     let db
     let table
+    let skeys
+
+    const names = (name, column) =>
+      db
+        .query(`SELECT ${column}, name FROM ${name} ORDER BY ${column}`)
+        .then(res =>
+          rowsOf(res).map(r => [String(r[column]).trim(), r.name])
+        )
 
     before(function () {
       db = options.db
-      return db
-        .execute(
-          'CREATE TABLE ak_code (code char(4) primary key, name varchar(30))'
+      const ddl = [
+        'CREATE TABLE ak_code (code char(4) primary key, name varchar(30))',
+        'CREATE TABLE ak_code_kid (id integer primary key, ' +
+          'code char(4), name varchar(30))',
+        'CREATE TABLE ak_skey (code varchar(10) primary key, name varchar(30))',
+        'CREATE TABLE ak_skid (code varchar(10) primary key, ' +
+          'parent_code varchar(10), name varchar(30))'
+      ]
+      return ddl
+        .reduce(
+          (chain, sql) => chain.then(() => db.execute(sql)),
+          Promise.resolve()
         )
-        .then(() => db.execute("INSERT INTO ak_code VALUES ('ab', 'first')"))
         .then(function () {
-          const def = entity('ak_code', {
+          const name = {type: 'string', maxLength: 30}
+          const def = entity(
+            'ak_code',
+            {
+              properties: {
+                code: {type: 'string', maxLength: 4, primaryKey: true},
+                name
+              }
+            },
+            {dialect: db.dialect}
+          )
+          def.hasMany('ak_code_kid as kids', {
             properties: {
-              code: {type: 'string', maxLength: 4, primaryKey: true},
-              name: {type: 'string', maxLength: 30}
+              id: {type: 'integer', primaryKey: true},
+              code: {type: 'string', maxLength: 4, $ref: 'ak_code'},
+              name
             }
           })
-          def.setDialect(db.dialect)
           table = def.new(db)
+          const skey = entity(
+            'ak_skey',
+            {
+              properties: {
+                code: {type: 'string', maxLength: 10, primaryKey: true},
+                name
+              }
+            },
+            {dialect: db.dialect}
+          )
+          skey.hasMany('ak_skid as kids', {
+            properties: {
+              code: {type: 'string', maxLength: 10, primaryKey: true},
+              parent_code: {
+                type: 'string',
+                maxLength: 10,
+                $ref: 'ak_skey'
+              },
+              name
+            }
+          })
+          skeys = skey.new(db)
         })
     })
 
+    beforeEach(function () {
+      return [
+        'DELETE FROM ak_code',
+        'DELETE FROM ak_code_kid',
+        'DELETE FROM ak_skey',
+        'DELETE FROM ak_skid',
+        "INSERT INTO ak_code VALUES ('ab', 'first')",
+        "INSERT INTO ak_code_kid VALUES (1, 'ab', 'k1')",
+        "INSERT INTO ak_skey VALUES ('1', 'one')",
+        "INSERT INTO ak_skey VALUES ('0', 'zero')",
+        "INSERT INTO ak_skid VALUES ('1', '1', 'kid one')"
+      ].reduce(
+        (chain, sql) => chain.then(() => db.execute(sql)),
+        Promise.resolve()
+      )
+    })
+
     after(function () {
-      return db.execute('DROP TABLE ak_code')
+      return ['ak_code', 'ak_code_kid', 'ak_skey', 'ak_skid'].reduce(
+        (chain, name) =>
+          chain.then(() => db.execute(`DROP TABLE ${name}`)),
+        Promise.resolve()
+      )
     })
 
     it('accepts a body key that names the stored row without its padding', function () {
       return table
         .update({code: 'ab', name: 'second'}, 'ab')
-        .then(() => db.query("SELECT name FROM ak_code WHERE code = 'ab'"))
-        .then(res => assert.strictEqual(rowsOf(res)[0].name, 'second'))
+        .then(() => names('ak_code', 'code'))
+        .then(rows => assert.deepStrictEqual(rows, [['ab', 'second']]))
+    })
+
+    it('accepts the children of a parent whose body key is unpadded', function () {
+      return table
+        .update(
+          {
+            code: 'ab',
+            name: 'second',
+            kids: [{id: 1, code: 'ab', name: 'k1x'}]
+          },
+          'ab'
+        )
+        .then(() => names('ak_code_kid', 'id'))
+        .then(rows => assert.deepStrictEqual(rows, [['1', 'k1x']]))
+    })
+
+    it('checks a differing body key without reading the associations', function () {
+      // every statement sent through query(), execute() included
+      const statements = []
+      const query = db.query
+      db.query = function (statement, params, options) {
+        statements.push(statement)
+        return query.call(this, statement, params, options)
+      }
+      return table
+        .update({code: 'ab', name: 'second'}, 'ab')
+        .finally(() => {
+          db.query = query
+        })
+        .then(() => {
+          const reads = statements.filter(
+            s => /^\s*SELECT/i.test(s) && /ak_code_kid/.test(s)
+          )
+          assert.strictEqual(reads.length, 1, reads.join('\n'))
+        })
+    })
+
+    for (const [body, stored] of [
+      ['01', '1'],
+      [' 1', '1'],
+      ['1.0', '1'],
+      ['0x1', '1'],
+      ['', '0']
+    ]) {
+      it(`refuses the string key '${body}' for the stored '${stored}'`, function () {
+        return skeys.update({code: body, name: 'changed'}, stored).then(
+          () => {
+            throw new Error('the update should have been refused')
+          },
+          err => {
+            assert(err instanceof EntityError, err.message)
+            return names('ak_skey', 'code').then(rows =>
+              assert.deepStrictEqual(rows, [
+                ['0', 'zero'],
+                ['1', 'one']
+              ])
+            )
+          }
+        )
+      })
+    }
+
+    it('refuses a second child whose string key reads as a stored one', function () {
+      return skeys
+        .update(
+          {
+            code: '1',
+            kids: [
+              {code: '1', parent_code: '1', name: 'kid one'},
+              {code: '01', parent_code: '1', name: 'changed'}
+            ]
+          },
+          '1'
+        )
+        .then(
+          () => {
+            throw new Error('the update should have been refused')
+          },
+          err => {
+            assert(err instanceof EntityError, err.message)
+            return names('ak_skid', 'code').then(rows =>
+              assert.deepStrictEqual(rows, [['1', 'kid one']])
+            )
+          }
+        )
+    })
+
+    it('refuses a child string key that only reads as the same number', function () {
+      return skeys
+        .update(
+          {
+            code: '1',
+            kids: [{code: '01', parent_code: '1', name: 'changed'}]
+          },
+          '1'
+        )
+        .then(
+          () => {
+            throw new Error('the update should have been refused')
+          },
+          err => {
+            assert(err instanceof EntityError, err.message)
+            return names('ak_skid', 'code').then(rows =>
+              assert.deepStrictEqual(rows, [['1', 'kid one']])
+            )
+          }
+        )
     })
   })
 }

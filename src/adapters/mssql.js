@@ -440,27 +440,34 @@ module.exports = function () {
     }
   }
 
-  // The value an integer property takes when it enters a record, or
-  // NaN when mssql would not store it. An integer property is bound
-  // as an int parameter, which converts the value with Number(),
-  // refuses NaN and what does not fit an int, and drops the fraction:
-  // this converts the same way, so every value stored before is
-  // stored the same.
+  // The integer properties this dialect coerces: `type: 'integer'`,
+  // which is bound as an int parameter. A list of types, like
+  // ['integer', 'null'], is bound as text and converted by the server
+  // into whatever the column is, so its value is left as it comes.
+  adapter.isIntegerProperty = function (property) {
+    return (
+      property.type === 'integer' &&
+      common.isIntegerProperty(property)
+    )
+  }
+
+  // The value an integer property takes when it enters a record. It is
+  // bound as an int parameter, which converts the value with Number():
+  // a decimal integer string that fits an int becomes that number, the
+  // value the parameter stored for it. Anything else is left as it
+  // comes, for the driver to store or refuse it as it did; nothing is
+  // refused here.
   adapter.toInteger = function (value) {
-    let number
-    try {
-      number = typeof value === 'number' ? value : Number(value)
-    } catch (err) {
-      return NaN
-    }
     if (
-      Number.isNaN(number) ||
-      number < -2147483648 ||
-      number > 2147483647
+      typeof value === 'string' &&
+      /^\s*[+-]?\d+\s*$/.test(value)
     ) {
-      return NaN
+      const integer = Number(value) + 0
+      if (integer >= -2147483648 && integer <= 2147483647) {
+        return integer
+      }
     }
-    return number | 0
+    return value
   }
 
   // The mssql driver runs tedious with useUTC (its default), so

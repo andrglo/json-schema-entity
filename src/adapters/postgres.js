@@ -2,14 +2,8 @@ var _ = require('lodash')
 var assert = require('assert')
 var common = require('./common')
 
-const POSTGRES_INTEGER = new RegExp(
-  '^[ \\t\\n\\r\\v\\f]*([+-]?)(' +
-    '0[xX](?:_?[0-9a-fA-F])+|' +
-    '0[oO](?:_?[0-7])+|' +
-    '0[bB](?:_?[01])+|' +
-    '[0-9](?:_?[0-9])*' +
-    ')[ \\t\\n\\r\\v\\f]*$'
-)
+// a decimal integer between the blanks postgres skips around it
+const DECIMAL_INTEGER = /^[ \t\n\r\v\f]*[+-]?[0-9]+[ \t\n\r\v\f]*$/
 
 module.exports = function () {
   var adapter = {
@@ -328,25 +322,38 @@ module.exports = function () {
     }
   }
 
+  // The integer properties this dialect coerces: all of them, as node-pg
+  // sends every value as text whatever its declared type
+  adapter.isIntegerProperty = common.isIntegerProperty
+
   // The value an integer property takes when it enters a record, or
-  // NaN when postgres would not store it. node-pg sends the value as
-  // text and the server parses it, so this accepts exactly that
-  // grammar: blanks of the C locale around an optional sign and
-  // decimal, 0x, 0o or 0b digits, with single underscores between
-  // digits. A number must be an integer. Unsafe integers are refused,
-  // as they cannot be held exactly as a number.
+  // undefined to refuse it. node-pg sends the value as text and the
+  // server parses it as an integer:
+  // - a decimal integer string becomes a number when it is a safe
+  //   integer, and stays a string beyond, for a bigint column to take
+  //   it as before;
+  // - a blank string is left as it comes, for the hooks to see it;
+  // - numbers and BigInts are left as they come, but NaN and Infinity;
+  // - anything else - other strings, booleans, objects - is refused, as
+  //   the server would refuse it.
   adapter.toInteger = function (value) {
-    if (typeof value === 'number') {
-      return Number.isSafeInteger(value) ? value : NaN
+    if (
+      typeof value === 'bigint' ||
+      (typeof value === 'number' && Number.isFinite(value))
+    ) {
+      return value
     }
-    const match =
-      typeof value === 'string' && POSTGRES_INTEGER.exec(value)
-    if (!match) {
-      return NaN
+    if (typeof value !== 'string') {
+      return undefined
     }
-    const digits = Number(match[2].replace(/_/g, ''))
-    const integer = match[1] === '-' ? 0 - digits : digits
-    return Number.isSafeInteger(integer) ? integer : NaN
+    if (/^\s*$/.test(value)) {
+      return value
+    }
+    if (!DECIMAL_INTEGER.test(value)) {
+      return undefined
+    }
+    const integer = Number(value) + 0
+    return Number.isSafeInteger(integer) ? integer : value
   }
 
   // node-pg parses `timestamp without time zone` values as

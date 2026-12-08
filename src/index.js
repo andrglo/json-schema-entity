@@ -6,6 +6,7 @@ var sqlView = require('./sql-view')
 var jst = require('./json-schema-table')
 var EntityError = require('./entity-error')
 const {
+  checkSchema,
   convertToUpdatedAt,
   getUpdatedAtColumnName,
   isIntegerProperty
@@ -82,9 +83,10 @@ function invalidInteger(name, value) {
 }
 
 // The integer properties of a record, and of the records of its
-// associations, are coerced in place to the number the dialect stores
-// for them (adapter.toInteger), so hooks and validations see that
-// number. A value the dialect would not store is refused.
+// associations, are coerced in place by the dialect (adapter.toInteger):
+// a decimal integer string becomes the number stored for it, so hooks
+// and validations see that number; a value the dialect refuses anyway
+// may be refused here.
 function coerceIntegers(record, data, errors) {
   if (record === null || typeof record !== 'object') {
     return errors
@@ -94,12 +96,12 @@ function coerceIntegers(record, data, errors) {
     if (
       value === undefined ||
       value === null ||
-      !isIntegerProperty(property)
+      !data.adapter.isIntegerProperty(property)
     ) {
       return
     }
     const integer = data.adapter.toInteger(value)
-    if (Number.isNaN(integer)) {
+    if (integer === undefined) {
       errors.push(invalidInteger(name, value))
     } else if (integer !== value) {
       record[name] = integer
@@ -124,13 +126,70 @@ function assertIntegers(record, data) {
   }
 }
 
+const DIGITS = /^\s*[+-]?\d+\s*$/
+
+// A key value as a number, for comparing numeric keys by value: a
+// BigInt for an integer, so digits beyond the safe integers still
+// compare exactly, a number otherwise; null when it is not numeric
+function numericKey(value) {
+  if (typeof value === 'bigint') {
+    return value
+  }
+  if (typeof value === 'string') {
+    if (DIGITS.test(value)) {
+      return BigInt(value.trim())
+    }
+    value = /\S/.test(value) ? Number(value) : NaN
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return null
+  }
+  return Number.isInteger(value) ? BigInt(value) : value
+}
+
+// Whether a key value in a record names the stored one. Strings compare
+// strictly: '01' and '1' are different keys of a text column. A stored
+// number - or the digits of a bigint of an integer property - compares
+// by value, as the column holds a number: 12, '12' and 12n are the same
+// key, and writing any of them stores the same value.
+function sameKeyValue(value, stored, property) {
+  if (value === stored) {
+    return true
+  }
+  if (value instanceof Date && stored instanceof Date) {
+    return value.getTime() === stored.getTime()
+  }
+  const numeric =
+    typeof stored === 'number' ||
+    typeof stored === 'bigint' ||
+    (typeof stored === 'string' &&
+      DIGITS.test(stored) &&
+      property !== undefined &&
+      isIntegerProperty(property))
+  if (!numeric) {
+    return false
+  }
+  const key = numericKey(value)
+  return key !== null && key === numericKey(stored)
+}
+
+function hasSameKey(record, stored, data) {
+  return (
+    Boolean(record && stored) &&
+    data.primaryKeyAttributes.every(name =>
+      sameKeyValue(record[name], stored[name], data.properties[name])
+    )
+  )
+}
+
 // An update writes the stored record: its key is the stored one. A
 // different key in the record being saved is accepted only when the
 // database finds that same stored row by it - a key the column compares
 // equal, like a padded or differently cased one. Any other key is
-// refused, so the update cannot write another row.
-function checkStoredKey(entity, stored, data, self, options) {
-  if (hasEqualPrimaryKey(entity, stored, data)) {
+// refused, so the update cannot write another row. The database is
+// asked for the key columns only, in the transaction of the update.
+function checkStoredKey(entity, stored, data, adapter, options) {
+  if (hasSameKey(entity, stored, data)) {
     return Promise.resolve()
   }
   const refuse = () => {
@@ -142,26 +201,46 @@ function checkStoredKey(entity, stored, data, self, options) {
         ' does not match the stored record'
     })
   }
-  const where = {}
-  let comparable = true
-  data.primaryKeyAttributes.forEach(function (name) {
-    const value = entity[name]
-    comparable =
-      comparable &&
-      (typeof value === 'string' || typeof value === 'number')
-    where[name] = value
-  })
-  if (!comparable) {
+  const params = data.primaryKeyAttributes.map(name => entity[name])
+  if (
+    !params.every(value =>
+      ['string', 'number', 'bigint'].includes(typeof value)
+    )
+  ) {
     return Promise.resolve().then(refuse)
   }
-  return self.fetch({where}, options).then(function (found) {
-    if (
-      found.length !== 1 ||
-      !hasEqualPrimaryKey(found[0], stored, data)
-    ) {
-      refuse()
-    }
-  })
+  let table = adapter.wrap(data.identity.name)
+  if (options.schema && adapter.db.dialect === 'postgres') {
+    table = `${checkSchema(options.schema)}.${table}`
+  }
+  const statement =
+    'SELECT ' +
+    data.primaryKeyFields
+      .map(field => adapter.wrap(field))
+      .join(',') +
+    ' FROM ' +
+    table +
+    ' WHERE ' +
+    data.primaryKeyFields
+      .map((field, index) => `${adapter.wrap(field)}=$${index + 1}`)
+      .join(' AND ')
+  return adapter.db
+    .query(statement, params, options)
+    .then(function (found) {
+      const same =
+        found.length === 1 &&
+        data.primaryKeyAttributes.every(function (name, index) {
+          const property = data.properties[name]
+          let value = found[0][data.primaryKeyFields[index]]
+          if (property.mapper && property.mapper.read) {
+            value = property.mapper.read(value, found[0])
+          }
+          return sameKeyValue(value, stored[name], property)
+        })
+      if (!same) {
+        refuse()
+      }
+    })
 }
 
 function validateModel(is, was, data) {
@@ -563,7 +642,7 @@ class TableRecordSchema {
     tableRecordInfo.set(this, {columns, methods, data, keys})
 
     _.forEach(data.properties, function (property, name) {
-      const integer = isIntegerProperty(property)
+      const integer = data.adapter.isIntegerProperty(property)
       columns.set(name, function (value) {
         // values read from the database are kept as they come
         if (
@@ -573,7 +652,7 @@ class TableRecordSchema {
           value !== null
         ) {
           const coerced = data.adapter.toInteger(value)
-          if (Number.isNaN(coerced)) {
+          if (coerced === undefined) {
             throw new EntityError({
               type: 'InvalidColumnData',
               message: 'Invalid value',
@@ -756,10 +835,10 @@ function loadIs(instance, record, it, isNew, alreadyBuilt) {
           was[key] =
             'was' in newValue
               ? newValue.was
-              : newValue.map(newValue =>
-                  'was' in newValue
-                    ? newValue.was
-                    : _.cloneDeep(instance[key])
+              : newValue.map((element, index) =>
+                  'was' in element
+                    ? element.was
+                    : _.cloneDeep(instance[key][index])
                 )
         } else if (_.isObject(newValue)) {
           was[key] =
@@ -864,7 +943,7 @@ function updateEntity(entity, values, data) {
     const extract = function (set, record) {
       set = _.isArray(set) ? set : [set].filter(Boolean)
       for (const item of set) {
-        if (hasEqualPrimaryKey(item, record, association.data)) {
+        if (hasSameKey(record, item, association.data)) {
           return item
         }
       }
@@ -1148,9 +1227,7 @@ function update(entity, was, options, data, adapter, parentKey) {
                 entities = toArray(entities)
                 for (var i = 0; i < entities.length; i++) {
                   var obj = entities[i]
-                  if (
-                    hasEqualPrimaryKey(entity, obj, association.data)
-                  ) {
+                  if (hasSameKey(entity, obj, association.data)) {
                     return obj
                   }
                 }
@@ -1180,7 +1257,12 @@ function update(entity, was, options, data, adapter, parentKey) {
                 })
               }
 
+              // the stored key scopes the records of the association and
+              // is the foreign key of the new ones; the key in the record,
+              // which names the same row, is accepted in their foreign key
               var primaryKeyValue = was[data.primaryKeyAttributes[0]]
+              var recordKeyValue =
+                entity[data.primaryKeyAttributes[0]]
 
               associatedIsEntity = _.isArray(associatedIsEntity)
                 ? associatedIsEntity
@@ -1192,8 +1274,10 @@ function update(entity, was, options, data, adapter, parentKey) {
               _.forEach(associatedIsEntity, function (is) {
                 if (is[association.data.foreignKey] !== void 0) {
                   // Should convert to string before comparing
+                  var foreignKeyValue = is[association.data.foreignKey]
                   if (
-                    is[association.data.foreignKey] != primaryKeyValue
+                    foreignKeyValue != recordKeyValue &&
+                    foreignKeyValue != primaryKeyValue
                   ) {
                      
                     throw new EntityError({
@@ -1223,7 +1307,7 @@ function update(entity, was, options, data, adapter, parentKey) {
               _.forEach(associatedWasEntity, function (was) {
                 var hasIs = false
                 _.forEach(toBeUpdated, function (is) {
-                  if (hasEqualPrimaryKey(was, is, association.data)) {
+                  if (hasSameKey(is, was, association.data)) {
                     hasIs = true
                     return false
                   }
@@ -1678,15 +1762,6 @@ module.exports = function (schemaName, schema, config) {
                         )
                   })
                   .then(function () {
-                    return checkStoredKey(
-                      entity,
-                      was[0],
-                      data,
-                      self,
-                      options
-                    )
-                  })
-                  .then(function () {
                     return validateModel(
                       entity,
                       was[0],
@@ -1695,21 +1770,22 @@ module.exports = function (schemaName, schema, config) {
                     )
                   })
                   .then(function () {
+                    const adapter = self.adapter
+                    const write = options =>
+                      checkStoredKey(
+                        entity,
+                        was[0],
+                        data,
+                        adapter,
+                        options
+                      ).then(() =>
+                        update(entity, was[0], options, data, adapter)
+                      )
                     return options.transaction
-                      ? update(
-                          entity,
-                          was[0],
-                          options,
-                          data,
-                          self.adapter
-                        )
+                      ? write(options)
                       : db.transaction(function (transaction) {
-                          return update(
-                            entity,
-                            was[0],
-                            Object.assign({}, options, {transaction}),
-                            data,
-                            self.adapter
+                          return write(
+                            Object.assign({}, options, {transaction})
                           )
                         }, options)
                   })
