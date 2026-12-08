@@ -8,8 +8,7 @@ var EntityError = require('./entity-error')
 const {
   checkSchema,
   convertToUpdatedAt,
-  getUpdatedAtColumnName,
-  isIntegerProperty
+  getUpdatedAtColumnName
 } = require('./adapters/common')
 
 const getErrorMessage = err => err.precedingErrors ? err.precedingErrors.map(e => e.message).join('; ') : err.message
@@ -63,15 +62,6 @@ const orderAssociations = (record, data) => {
     }
   })
   return record
-}
-
-const hasEqualPrimaryKey = function (a, b, data) {
-  let same = false
-  _.forEach(data.primaryKeyAttributes, function (name) {
-    same = a[name] === b[name] || Number(a[name]) === Number(b[name])
-    return same
-  })
-  return same
 }
 
 function invalidInteger(name, value) {
@@ -147,6 +137,26 @@ function numericKey(value) {
   return Number.isInteger(value) ? BigInt(value) : value
 }
 
+// Whether a stored key value is held by a numeric column: a number, a
+// BigInt, or the text of a number - a bigint, a decimal - of a property
+// declared integer or number
+function isNumericKey(stored, property) {
+  if (typeof stored === 'number' || typeof stored === 'bigint') {
+    return true
+  }
+  if (typeof stored !== 'string' || property === undefined) {
+    return false
+  }
+  const types = (
+    Array.isArray(property.type) ? property.type : [property.type]
+  ).filter(type => type !== 'null')
+  return (
+    types.length > 0 &&
+    types.every(type => type === 'integer' || type === 'number') &&
+    numericKey(stored) !== null
+  )
+}
+
 // Whether a key value in a record names the stored one. Strings compare
 // strictly: '01' and '1' are different keys of a text column. A stored
 // number - or the digits of a bigint of an integer property - compares
@@ -159,14 +169,7 @@ function sameKeyValue(value, stored, property) {
   if (value instanceof Date && stored instanceof Date) {
     return value.getTime() === stored.getTime()
   }
-  const numeric =
-    typeof stored === 'number' ||
-    typeof stored === 'bigint' ||
-    (typeof stored === 'string' &&
-      DIGITS.test(stored) &&
-      property !== undefined &&
-      isIntegerProperty(property))
-  if (!numeric) {
+  if (!isNumericKey(stored, property)) {
     return false
   }
   const key = numericKey(value)
@@ -186,8 +189,11 @@ function hasSameKey(record, stored, data) {
 // different key in the record being saved is accepted only when the
 // database finds that same stored row by it - a key the column compares
 // equal, like a padded or differently cased one. Any other key is
-// refused, so the update cannot write another row. The database is
-// asked for the key columns only, in the transaction of the update.
+// refused, so the update cannot write another row. A numeric key is
+// compared by value, which is all the database would do, so a different
+// one is refused without asking it; only text keys are checked by the
+// database, reading the key columns only, in the transaction of the
+// update. Key parts that are equal are sent as stored.
 function checkStoredKey(entity, stored, data, adapter, options) {
   if (hasSameKey(entity, stored, data)) {
     return Promise.resolve()
@@ -201,12 +207,20 @@ function checkStoredKey(entity, stored, data, adapter, options) {
         ' does not match the stored record'
     })
   }
-  const params = data.primaryKeyAttributes.map(name => entity[name])
-  if (
-    !params.every(value =>
-      ['string', 'number', 'bigint'].includes(typeof value)
+  const params = []
+  const comparable = data.primaryKeyAttributes.every(function (name) {
+    const property = data.properties[name]
+    if (sameKeyValue(entity[name], stored[name], property)) {
+      params.push(stored[name])
+      return true
+    }
+    params.push(entity[name])
+    return (
+      typeof entity[name] === 'string' &&
+      !isNumericKey(stored[name], property)
     )
-  ) {
+  })
+  if (!comparable) {
     return Promise.resolve().then(refuse)
   }
   let table = adapter.wrap(data.identity.name)
@@ -267,9 +281,7 @@ function validateModel(is, was, data) {
 
                 var findAndRemove = function (arr, obj) {
                   var res = _.remove(arr, function (e) {
-                    if (
-                      hasEqualPrimaryKey(e, obj, association.data)
-                    ) {
+                    if (hasSameKey(obj, e, association.data)) {
                       return true
                     }
                   })
@@ -836,7 +848,7 @@ function loadIs(instance, record, it, isNew, alreadyBuilt) {
             'was' in newValue
               ? newValue.was
               : newValue.map((element, index) =>
-                  'was' in element
+                  _.isObject(element) && 'was' in element
                     ? element.was
                     : _.cloneDeep(instance[key][index])
                 )
@@ -1260,6 +1272,8 @@ function update(entity, was, options, data, adapter, parentKey) {
               // the stored key scopes the records of the association and
               // is the foreign key of the new ones; the key in the record,
               // which names the same row, is accepted in their foreign key
+              var primaryKeyProperty =
+                data.properties[data.primaryKeyAttributes[0]]
               var primaryKeyValue = was[data.primaryKeyAttributes[0]]
               var recordKeyValue =
                 entity[data.primaryKeyAttributes[0]]
@@ -1273,11 +1287,18 @@ function update(entity, was, options, data, adapter, parentKey) {
               var toBeUpdated = []
               _.forEach(associatedIsEntity, function (is) {
                 if (is[association.data.foreignKey] !== void 0) {
-                  // Should convert to string before comparing
                   var foreignKeyValue = is[association.data.foreignKey]
                   if (
-                    foreignKeyValue != recordKeyValue &&
-                    foreignKeyValue != primaryKeyValue
+                    !sameKeyValue(
+                      foreignKeyValue,
+                      primaryKeyValue,
+                      primaryKeyProperty
+                    ) &&
+                    !sameKeyValue(
+                      foreignKeyValue,
+                      recordKeyValue,
+                      primaryKeyProperty
+                    )
                   ) {
                      
                     throw new EntityError({
@@ -1762,14 +1783,8 @@ module.exports = function (schemaName, schema, config) {
                         )
                   })
                   .then(function () {
-                    return validateModel(
-                      entity,
-                      was[0],
-                      data,
-                      options
-                    )
-                  })
-                  .then(function () {
+                    // the key is checked before the validations, which
+                    // run in the transaction callback, as the update
                     const adapter = self.adapter
                     const write = options =>
                       checkStoredKey(
@@ -1778,9 +1793,19 @@ module.exports = function (schemaName, schema, config) {
                         data,
                         adapter,
                         options
-                      ).then(() =>
-                        update(entity, was[0], options, data, adapter)
                       )
+                        .then(() =>
+                          validateModel(entity, was[0], data, options)
+                        )
+                        .then(() =>
+                          update(
+                            entity,
+                            was[0],
+                            options,
+                            data,
+                            adapter
+                          )
+                        )
                     return options.transaction
                       ? write(options)
                       : db.transaction(function (transaction) {

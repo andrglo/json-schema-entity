@@ -400,6 +400,12 @@ module.exports = function (options) {
       )
     })
 
+    for (const value of ['abc', '99999999999', '1.5']) {
+      it(`refuses the key '${value}' of an integer column`, function () {
+        return expectRefusal(table.update({id: value, name: 'x'}, 3))
+      })
+    }
+
     it('refuses saving an instance whose key was changed', function () {
       return table.fetch({where: {id: 3}}).then(([parent]) => {
         parent.id = 2
@@ -476,6 +482,9 @@ module.exports = function (options) {
     let db
     let table
     let skeys
+    let nkeys
+    // the validations that ran, while a spec records them
+    let ran = null
 
     const names = (name, column) =>
       db
@@ -492,7 +501,9 @@ module.exports = function (options) {
           'code char(4), name varchar(30))',
         'CREATE TABLE ak_skey (code varchar(10) primary key, name varchar(30))',
         'CREATE TABLE ak_skid (code varchar(10) primary key, ' +
-          'parent_code varchar(10), name varchar(30))'
+          'parent_code varchar(10), name varchar(30))',
+        'CREATE TABLE ak_nkey (code numeric(12, 0) primary key, ' +
+          'name varchar(30))'
       ]
       return ddl
         .reduce(
@@ -529,7 +540,14 @@ module.exports = function (options) {
             },
             {dialect: db.dialect}
           )
-          skey.hasMany('ak_skid as kids', {
+          const record = label =>
+            function () {
+              if (ran) {
+                ran.push(`${label}:${this.code}`)
+              }
+            }
+          skey.validate('parent', record('parent'))
+          const kids = skey.hasMany('ak_skid as kids', {
             properties: {
               code: {type: 'string', maxLength: 10, primaryKey: true},
               parent_code: {
@@ -540,7 +558,24 @@ module.exports = function (options) {
               name
             }
           })
+          kids.validate('created', record('create'), {onUpdate: false})
+          kids.validate('updated', record('update'), {onCreate: false})
+          kids.validate('destroyed', record('destroy'), {
+            onCreate: false,
+            onUpdate: false,
+            onDestroy: true
+          })
           skeys = skey.new(db)
+          nkeys = entity(
+            'ak_nkey',
+            {
+              properties: {
+                code: {type: 'number', primaryKey: true},
+                name
+              }
+            },
+            {dialect: db.dialect}
+          ).new(db)
         })
     })
 
@@ -550,6 +585,8 @@ module.exports = function (options) {
         'DELETE FROM ak_code_kid',
         'DELETE FROM ak_skey',
         'DELETE FROM ak_skid',
+        'DELETE FROM ak_nkey',
+        "INSERT INTO ak_nkey VALUES (1, 'one')",
         "INSERT INTO ak_code VALUES ('ab', 'first')",
         "INSERT INTO ak_code_kid VALUES (1, 'ab', 'k1')",
         "INSERT INTO ak_skey VALUES ('1', 'one')",
@@ -562,11 +599,102 @@ module.exports = function (options) {
     })
 
     after(function () {
-      return ['ak_code', 'ak_code_kid', 'ak_skey', 'ak_skid'].reduce(
+      return [
+        'ak_code',
+        'ak_code_kid',
+        'ak_skey',
+        'ak_skid',
+        'ak_nkey'
+      ].reduce(
         (chain, name) =>
           chain.then(() => db.execute(`DROP TABLE ${name}`)),
         Promise.resolve()
       )
+    })
+
+    const refused = promise =>
+      promise.then(
+        () => {
+          throw new Error('the update should have been refused')
+        },
+        err => assert(err instanceof EntityError, err.message)
+      )
+
+    for (const value of ['abc', '', '1x']) {
+      it(`refuses the key '${value}' of a numeric column, in a usable transaction`, function () {
+        return db
+          .transaction(transaction =>
+            refused(
+              nkeys.update({code: value, name: 'changed'}, 1, {
+                transaction
+              })
+            ).then(() =>
+              db.query('SELECT name FROM ak_nkey', [], {transaction})
+            )
+          )
+          .then(res =>
+            assert.deepStrictEqual(
+              rowsOf(res).map(r => r.name),
+              ['one']
+            )
+          )
+      })
+    }
+
+    it('runs the validations of new and removed records by stored key', function () {
+      const seen = []
+      ran = seen
+      return skeys
+        .update(
+          {
+            code: '1',
+            kids: [{code: '01', name: 'new kid'}]
+          },
+          '1'
+        )
+        .finally(() => {
+          ran = null
+        })
+        .then(() =>
+          assert.deepStrictEqual(seen, [
+            'parent:1',
+            'create:01',
+            'destroy:1'
+          ])
+        )
+    })
+
+    it('checks the key before running the validations', function () {
+      const seen = []
+      ran = seen
+      return refused(skeys.update({code: '01', name: 'x'}, '1'))
+        .finally(() => {
+          ran = null
+        })
+        .then(() => assert.deepStrictEqual(seen, []))
+    })
+
+    it('refuses a child foreign key that only reads as the parent key', function () {
+      return db
+        .execute("INSERT INTO ak_skey VALUES ('01', 'zero one')")
+        .then(() =>
+          db.execute("INSERT INTO ak_skid VALUES ('k1', '01', 'kid')")
+        )
+        .then(() =>
+          refused(
+            skeys.update(
+              {
+                code: '01',
+                kids: [{code: 'k1', parent_code: 1, name: 'changed'}]
+              },
+              '01'
+            )
+          )
+        )
+        .then(() =>
+          db.query("SELECT name FROM ak_skid WHERE code = 'k1'")
+        )
+        .then(res => assert.strictEqual(rowsOf(res)[0].name, 'kid'))
     })
 
     it('accepts a body key that names the stored row without its padding', function () {

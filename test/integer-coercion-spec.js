@@ -54,8 +54,8 @@ const cases = [
   ["'12.0'", '12.0', {postgres: ENTITY, mssql: 12}],
   ["'12.5'", '12.5', {postgres: ENTITY, mssql: 12}],
   ['12', 12, {postgres: 12, mssql: 12}],
-  ['12.5', 12.5, {postgres: DB, mssql: 12}],
-  ['-12.5', -12.5, {postgres: DB, mssql: -12}],
+  ['12.5', 12.5, {postgres: ENTITY, mssql: 12}],
+  ['-12.5', -12.5, {postgres: ENTITY, mssql: -12}],
   ["'1e3'", '1e3', {postgres: ENTITY, mssql: 1000}],
   ['1e3', 1e3, {postgres: 1000, mssql: 1000}],
   ['true', true, {postgres: ENTITY, mssql: 1}],
@@ -207,7 +207,7 @@ module.exports = function (options) {
       ["''", '', {postgres: '', mssql: ''}],
       ["'   '", '   ', {postgres: '   ', mssql: '   '}],
       ['true', true, {mssql: true}],
-      ['12.5', 12.5, {postgres: 12.5, mssql: 12.5}],
+      ['12.5', 12.5, {mssql: 12.5}],
       ["'12.5'", '12.5', {mssql: '12.5'}],
       ["'1e3'", '1e3', {mssql: '1e3'}],
       ["' 12 '", ' 12 ', {postgres: 12, mssql: 12}]
@@ -317,6 +317,17 @@ module.exports = function (options) {
     })
 
     // both drivers return a bigint as a string
+    // mssql stored it on update, and create threw inside the library
+    it('creates an integer sent in an array as update does', function () {
+      return storedText('n', [7]).then(stored => {
+        if (db.dialect === 'mssql') {
+          assert.strictEqual(stored, '7')
+        } else {
+          assert(stored instanceof EntityError, String(stored))
+        }
+      })
+    })
+
     it('keeps the values read from the database as they come', function () {
       const rowId = ++id
       return db

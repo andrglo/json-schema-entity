@@ -333,14 +333,12 @@ module.exports = function () {
   //   integer, and stays a string beyond, for a bigint column to take
   //   it as before;
   // - a blank string is left as it comes, for the hooks to see it;
-  // - numbers and BigInts are left as they come, but NaN and Infinity;
+  // - integer numbers and BigInts are left as they come, beyond the
+  //   safe integers too; other numbers are refused;
   // - anything else - other strings, booleans, objects - is refused, as
   //   the server would refuse it.
   adapter.toInteger = function (value) {
-    if (
-      typeof value === 'bigint' ||
-      (typeof value === 'number' && Number.isFinite(value))
-    ) {
+    if (typeof value === 'bigint' || Number.isInteger(value)) {
       return value
     }
     if (typeof value !== 'string') {
